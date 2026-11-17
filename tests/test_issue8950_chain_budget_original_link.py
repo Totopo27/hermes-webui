@@ -151,11 +151,9 @@ def _migrate_chain(root_sid, hops):
         models.SESSIONS[new_sid].save(touch_updated_at=False, skip_index=True)
         sid = new_sid
     tip = sid
-    if _sidecar(tip)["share_token"] != token:
-        payload = _sidecar(tip)
-        payload["share_token"] = token
-        payload["share_created_at"] = 1000.0
-        _write_sidecar(tip, payload)
+    # Every real migration must carry the token on its own. Restoring it here
+    # would hide a propagation failure, so a lost token fails the builder.
+    assert _sidecar(tip)["share_token"] == token, "the compression chain lost the inherited token"
     return tip, token
 
 

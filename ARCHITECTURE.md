@@ -1872,6 +1872,11 @@ Complete list of all HTTP endpoints as of Sprint 1 (v0.3).
                                   runtime_ledger_unavailable); files and rows are kept.
                                -> 500 {"ok": false, "error": "state_db_cleanup_failed"}
                                   when the state.db delete fails; files are kept.
+                               -> 500 {"ok": false, "error": "share_succession_record_failed"}
+                                  when a compression intermediate's succession record (the
+                                  ids that keep an inherited share link refreshable and
+                                  revocable from its continuation) cannot be written;
+                                  files are kept.
     /api/chat/start            {"session_id", "message", "model"?, "workspace"?}
                                -> {"stream_id", "session_id"}. Starts agent daemon thread.
     /api/chat                  (fallback, sync) {"session_id", "message", "model"?, "workspace"?}
@@ -1882,8 +1887,14 @@ Complete list of all HTTP endpoints as of Sprint 1 (v0.3).
                                the snapshot writer leaves a revoked file untouched and mints a
                                new token), so an old URL stays dead for anyone who kept it.
                                Returns 200 and mints a replacement token with token_reassigned: true
-                               and replaced_token when the recorded token belongs to another owner
-                               (does not answer 409).
+                               and replaced_token when the recorded token is proven to belong to
+                               another owner.
+                               Returns 409 when ownership of the recorded token cannot be
+                               confirmed (a lineage read failed, the continuation has not been
+                               saved yet, the chain exceeds the hop bound, or an intermediate
+                               compression session is missing without a succession record):
+                               nothing is published and the session keeps its recorded token,
+                               so a later refresh or "Stop sharing" can still reach that link.
     /api/share/revoke          {"session_id"} -> revokes the current public snapshot link.
                                Returns 409 when positive ownership cannot be established,
                                leaving the snapshot and the public link untouched.

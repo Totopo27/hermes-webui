@@ -2180,14 +2180,20 @@ class Session:
                 # return) or failed (raise) save below cannot leave the
                 # adopted value looking like this object's own change.
                 self._reasoning_effort_saved = on_disk
-        # ── #8735 single-writer share pair ─────────────────────────────
-        # ``update_session_share_fields`` is the only writer of
-        # share_token/share_created_at. Every other whole-session save (rename,
-        # append, an after-turn save from an object that outlived the LRU cache)
+        # ── #8735 share pair on whole-session saves ────────────────────
+        # ``update_session_share_fields`` is the intended writer of
+        # share_token/share_created_at. A whole-session save (rename, append,
+        # an after-turn save from an object that outlived the LRU cache)
         # re-reads the pair from the FILE under the persistence lock and adopts
-        # it. Comparing the disk and not the in-memory baseline is what stops a
-        # stale copy from writing an old token back over a newer one that revoke
-        # could then no longer reach.
+        # it when this object has no own pair change against its saved baseline,
+        # or when the disk moved away from that baseline. Comparing the disk and
+        # not only the in-memory baseline is what stops a stale copy from
+        # writing an old token back over a newer one that revoke could then no
+        # longer reach. This is not exclusive: an own pair change made against
+        # an unchanged durable baseline is still written by a save with
+        # ``touch_updated_at=True``; with ``touch_updated_at=False`` an explicit
+        # clear is kept and a nonempty pending token is kept only while its
+        # snapshot is not definitively absent (below).
         on_disk_share = _persisted_share_fields(self.path)
         if on_disk_share is not _SHARE_FIELDS_ABSENT:
             share_baseline = (

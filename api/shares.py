@@ -1168,6 +1168,107 @@ class _LineageInconclusiveSentinel:
 _LINEAGE_INCONCLUSIVE = _LineageInconclusiveSentinel()
 
 
+class _LineageInvalidSentinel:
+    """Sentinel returned when a session file exists but its lineage is malformed (#8950).
+
+    Distinct from ``None`` (confirmed absence): a malformed record is evidence
+    that cannot be trusted, never the producer's not-yet-saved window.
+    """
+
+    def __bool__(self) -> bool:
+        return False
+
+    def __repr__(self) -> str:
+        return "<LINEAGE_INVALID>"
+
+
+_LINEAGE_INVALID = _LineageInvalidSentinel()
+
+# Succession records of deleted compression intermediates live next to the
+# snapshots: they exist only so share authority can still cross the gap.
+_SUCCESSION_DIRNAME = "succession"
+
+
+def _succession_record_path(sid: str) -> Path:
+    return SHARES_DIR / _SUCCESSION_DIRNAME / f"{sid}.json"
+
+
+def _read_deleted_session_lineage(sid: str) -> tuple[str, bool, str] | None | object:
+    """The lineage a deleted compression intermediate recorded when it was deleted.
+
+    Returns ``None`` when no record exists, ``_LINEAGE_INVALID`` for a malformed
+    record and ``_LINEAGE_INCONCLUSIVE`` when the record cannot be read. A record
+    only ever describes an intermediate (parent, snapshot marker, continuation),
+    and the walks still require both surviving neighbours to name this id, so it
+    supplies exactly the evidence the deleted sidecar supplied (#8950).
+    """
+    path = _succession_record_path(sid)
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError:
+        return _LINEAGE_INCONCLUSIVE
+    except ValueError:
+        return _LINEAGE_INVALID
+    try:
+        payload = json.loads(raw_text)
+    except ValueError:
+        return _LINEAGE_INVALID
+    if not isinstance(payload, dict) or payload.get("session_id") != sid:
+        return _LINEAGE_INVALID
+    parent = payload.get("parent_session_id")
+    continuation = payload.get("pre_compression_continuation_session_id")
+    if (
+        not isinstance(parent, str)
+        or not isinstance(continuation, str)
+        or payload.get("pre_compression_snapshot") is not True
+        or not parent.strip()
+        or not continuation.strip()
+    ):
+        return _LINEAGE_INVALID
+    return (parent.strip(), True, continuation.strip())
+
+
+def record_deleted_session_succession(sid: str) -> bool:
+    """Keep the succession of a compression intermediate provable after its delete (#8950).
+
+    A chain A -> B -> C that inherited A's link loses the only evidence joining A
+    and C when B's sidecar is removed: refresh from C could no longer reuse the
+    link and "Stop sharing" on C could no longer reach it, while A (the owner)
+    still exists and the link stays readable. The delete handler calls this
+    before anything is removed. When B is an intermediate (it names a parent, is
+    a pre-compression snapshot and names its continuation), that lineage triple
+    is recorded; ids and a timestamp only, no conversation content.
+
+    Returns False only when a record was needed and could not be written; the
+    caller then refuses the delete while the session is still whole.
+    """
+    sid = str(sid or "").strip()
+    lineage = _read_session_lineage(sid)
+    if not isinstance(lineage, tuple):
+        if lineage is _LINEAGE_INCONCLUSIVE:
+            logger.warning("Could not read the lineage of session %s before deleting it", sid)
+        return True
+    parent_id, is_snapshot, continuation_id = lineage
+    if not (parent_id and is_snapshot and continuation_id):
+        return True
+    payload = {
+        "session_id": sid,
+        "parent_session_id": parent_id,
+        "pre_compression_snapshot": True,
+        "pre_compression_continuation_session_id": continuation_id,
+        "recorded_at": time.time(),
+    }
+    try:
+        with _SHARE_LOCK:
+            _write_json_atomic(_succession_record_path(sid), payload)
+    except Exception:
+        logger.warning("Failed to record the succession of deleted session %s", sid, exc_info=True)
+        return False
+    return True
+
+
 def _read_session_lineage(sid: str) -> tuple[str, bool, str] | None | object:
     """Return (parent_session_id, is_pre_compression_snapshot, continuation_session_id).
 
@@ -1175,7 +1276,10 @@ def _read_session_lineage(sid: str) -> tuple[str, bool, str] | None | object:
     (None) or does not carry the lineage keys (e.g. pushed past the prefix budget
     by an oversized field such as compression_anchor_summary), falls back to a
     NONMUTATING read of the raw persisted document (#8950 LINEAGE-RAW-F1).
-    Returns None if the session file is missing, unsafe, or unparseable.
+    Returns None only when the session file is confirmed absent and no
+    succession record exists for a deleted intermediate (otherwise the record's
+    lineage is returned). Returns _LINEAGE_INVALID when the id is unsafe or the
+    file exists but is unparseable or carries malformed lineage.
     Returns _LINEAGE_INCONCLUSIVE if reading the session file fails with an
     I/O error (stat failure, permission denial, or transient failure) (#8950).
 
@@ -1188,17 +1292,17 @@ def _read_session_lineage(sid: str) -> tuple[str, bool, str] | None | object:
     observation of the raw file supplies marker and reciprocal IDs together.
     """
     if not sid:
-        return None
+        return _LINEAGE_INVALID
     try:
         from api import models
 
         if not models.is_safe_session_id(sid):
-            return None
+            return _LINEAGE_INVALID
         session_path = models.SESSION_DIR / f"{sid}.json"
         try:
             st = session_path.stat()
         except (FileNotFoundError, NotADirectoryError):
-            return None
+            return _read_deleted_session_lineage(sid)
         except OSError:
             return _LINEAGE_INCONCLUSIVE
 
@@ -1210,9 +1314,9 @@ def _read_session_lineage(sid: str) -> tuple[str, bool, str] | None | object:
             raw_parent = prefix.get("parent_session_id")
             raw_continuation = prefix.get("pre_compression_continuation_session_id")
             if raw_parent is not None and not isinstance(raw_parent, str):
-                return None
+                return _LINEAGE_INVALID
             if raw_continuation is not None and not isinstance(raw_continuation, str):
-                return None
+                return _LINEAGE_INVALID
             return (
                 str(raw_parent or "").strip(),
                 prefix.get("pre_compression_snapshot") is True,
@@ -1224,26 +1328,26 @@ def _read_session_lineage(sid: str) -> tuple[str, bool, str] | None | object:
         try:
             raw_text = session_path.read_text(encoding="utf-8")
         except (FileNotFoundError, NotADirectoryError):
-            return None
+            return _read_deleted_session_lineage(sid)
         except OSError:
             return _LINEAGE_INCONCLUSIVE
         except (UnicodeDecodeError, ValueError):
-            return None
+            return _LINEAGE_INVALID
 
         try:
             raw_payload = json.loads(raw_text)
         except (json.JSONDecodeError, ValueError):
-            return None
+            return _LINEAGE_INVALID
         if not isinstance(raw_payload, dict):
-            return None
+            return _LINEAGE_INVALID
 
         raw_parent = raw_payload.get("parent_session_id")
         raw_continuation = raw_payload.get("pre_compression_continuation_session_id")
         # Malformed lineage identity fails closed instead of being coerced.
         if raw_parent is not None and not isinstance(raw_parent, str):
-            return None
+            return _LINEAGE_INVALID
         if raw_continuation is not None and not isinstance(raw_continuation, str):
-            return None
+            return _LINEAGE_INVALID
 
         # Strict raw boolean: only JSON ``true`` marks a pre-compression snapshot.
         return (
@@ -1255,7 +1359,7 @@ def _read_session_lineage(sid: str) -> tuple[str, bool, str] | None | object:
         return _LINEAGE_INCONCLUSIVE
     except Exception:
         logger.debug("Failed to read session lineage for %s", sid, exc_info=True)
-        return None
+        return _LINEAGE_INVALID
 
 
 def _compression_continuation_state(child_sid: str, parent_sid: str) -> str:
@@ -1273,12 +1377,16 @@ def _compression_continuation_state(child_sid: str, parent_sid: str) -> str:
     Returns 'unknown' when ancestry cannot be conclusively verified:
     - the first hop (*child_sid*) has no readable lineage (sidecar absent,
       i.e. the acting session has not been saved for the first time yet);
+    - an intermediate ancestor's sidecar is confirmed absent and no succession
+      record survives its delete: the missing link proves only that ownership
+      cannot be confirmed, not that the token belongs to another conversation,
+      so refresh defers instead of replacing the link (#8950);
     - the ancestry walk exceeds the hop depth bound (_MAX_COMPRESSION_CHAIN_HOPS);
     - any session lineage read encounters an I/O or transient read error.
 
     Returns 'no' when foreign ownership or broken ancestry is proven:
     - broken reciprocal link (missing pre-compression marker or mismatched continuation id);
-    - missing or unparseable intermediate ancestor sidecar;
+    - unparseable or malformed intermediate ancestor sidecar, or an absent owner;
     - cyclic lineage detected;
     - unsafe or missing session identifiers;
     - *child_sid* and *parent_sid* are identical or empty.
@@ -1298,7 +1406,7 @@ def _compression_continuation_state(child_sid: str, parent_sid: str) -> str:
             curr_lineage = _read_session_lineage(curr)
             if curr_lineage is _LINEAGE_INCONCLUSIVE:
                 return "unknown"
-            if curr_lineage is None:
+            if not isinstance(curr_lineage, tuple):
                 if hop == 0:
                     return "unknown"
                 return "no"
@@ -1312,7 +1420,9 @@ def _compression_continuation_state(child_sid: str, parent_sid: str) -> str:
             parent_lineage = _read_session_lineage(parent_id)
             if parent_lineage is _LINEAGE_INCONCLUSIVE:
                 return "unknown"
-            if parent_lineage is None:
+            if parent_lineage is None and parent_id != parent_sid:
+                return "unknown"
+            if not isinstance(parent_lineage, tuple):
                 return "no"
             _, is_snapshot, continuation_id = parent_lineage
             if not is_snapshot or continuation_id != curr:
@@ -1361,9 +1471,11 @@ def _share_succession_state(owner_sid: str, acting_sid: str) -> str:
     Each hop requires the ancestor to be a ``pre_compression_snapshot`` naming
     the next session as its ``pre_compression_continuation_session_id``, and the
     declared child to name that exact previous session as its ``parent_session_id``.
-    When the walk reaches *acting_sid*, an absent or unreadable acting-session
-    sidecar is accepted because the owner durably declared the succession; a
-    readable sidecar that names a different parent contradicts it and answers 'no'.
+    When the walk reaches *acting_sid*, only a confirmed-absent acting-session
+    sidecar is accepted, because the producer durably marks the owner before the
+    continuation's first save; a readable sidecar must name the previous hop as
+    its parent. A malformed sidecar answers 'no' and an unreadable one answers
+    'unknown': neither is the producer's not-yet-saved window (#8950).
 
     Returns 'yes' only when the walk reaches *acting_sid* through reciprocally
     verified hops.
@@ -1386,7 +1498,7 @@ def _share_succession_state(owner_sid: str, acting_sid: str) -> str:
             curr_lineage = _read_session_lineage(curr)
             if curr_lineage is _LINEAGE_INCONCLUSIVE:
                 return "unknown"
-            if curr_lineage is None:
+            if not isinstance(curr_lineage, tuple):
                 return "no"
 
             _, is_snapshot, continuation_id = curr_lineage
@@ -1399,16 +1511,21 @@ def _share_succession_state(owner_sid: str, acting_sid: str) -> str:
 
             if continuation_id == acting_sid:
                 acting_lineage = _read_session_lineage(acting_sid)
-                if isinstance(acting_lineage, tuple):
-                    parent_id, _, _ = acting_lineage
-                    if parent_id != curr:
-                        return "no"
+                if acting_lineage is _LINEAGE_INCONCLUSIVE:
+                    return "unknown"
+                if acting_lineage is None:
+                    return "yes"
+                if not isinstance(acting_lineage, tuple):
+                    return "no"
+                parent_id, _, _ = acting_lineage
+                if parent_id != curr:
+                    return "no"
                 return "yes"
 
             next_lineage = _read_session_lineage(continuation_id)
             if next_lineage is _LINEAGE_INCONCLUSIVE:
                 return "unknown"
-            if next_lineage is None:
+            if not isinstance(next_lineage, tuple):
                 return "no"
             parent_id, _, _ = next_lineage
             if parent_id != curr:

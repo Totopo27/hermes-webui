@@ -76,6 +76,7 @@ from api.shares import (
     ShareTokenOwnershipError,
     build_share_snapshot,
     load_share,
+    record_deleted_session_succession,
     revoke_share,
     revoke_share_owned_by,
     write_share_snapshot,
@@ -21597,6 +21598,12 @@ def handle_post(handler, parsed) -> bool:
             # #8837: revoke its link first; a revoke that fails refuses the delete.
             if not _revoke_owned_shares_before_delete(sid, p):
                 return j(handler, {"ok": False, "error": "share_revoke_failed", "action": "session_delete"}, status=500)
+            # #8950: a compression intermediate records its succession before its
+            # sidecar goes, so the continuation that inherited an ancestor's link
+            # can still refresh it and "Stop sharing" can still reach it. A
+            # record that cannot be written refuses the delete while it is whole.
+            if not record_deleted_session_succession(sid):
+                return j(handler, {"ok": False, "error": "share_succession_record_failed", "action": "session_delete"}, status=500)
             # Delete state.db rows BEFORE any user-visible file. A refusal (live
             # gateway work, unfenceable ledger) or a failed commit must leave the
             # whole session intact instead of stranding an unrecoverable
