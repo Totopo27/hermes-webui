@@ -29,6 +29,8 @@
 
 ### Security
 
+- **A share link now belongs to the session that created it (#8950, refs #8734 and #8735).** Refreshing or stopping a share from another session no longer takes over or closes a link that session doesn't own. A link inherited through context compression stays with its owner, including after a compressed session in between is deleted; when ownership can't be confirmed, the share request answers with a conflict instead of replacing the link. A stale save can no longer overwrite a session's share token. Thanks @webtecnica.
+
 - **A malformed passkey response is refused with 400/401, never a server error.** Registering or signing in with a
   crafted passkey response, for example one whose declared credential ID is longer than the real one, could make the
   CBOR reader raise an unexpected error and answer `500 Internal server error`. Every malformed registration or login
