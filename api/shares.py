@@ -18,6 +18,7 @@ import mimetypes
 import os
 import re
 import secrets
+import stat
 import tempfile
 import threading
 import time
@@ -1091,6 +1092,401 @@ def build_share_snapshot(session) -> dict:
     }
 
 
+class ShareTokenOwnershipError(Exception):
+    """A share token names a public snapshot owned by a different session.
+
+    Domain error, not a generic failure: the ``/api/share/*`` handlers map it to
+    an explicit 409 naming both sessions, so a cross-session token can never be
+    answered with a silent 200 or fall through to a 500. See #8734.
+    """
+
+    def __init__(self, token: str, owner_session_id: str, acting_session_id: str):
+        self.token = str(token or "")
+        self.owner_session_id = str(owner_session_id or "")
+        self.acting_session_id = str(acting_session_id or "")
+        super().__init__(
+            f"Share token '{self.token}' belongs to session '{self.owner_session_id}', "
+            f"not '{self.acting_session_id}'"
+        )
+
+
+class ShareTokenAncestryUncertainError(ShareTokenOwnershipError):
+    """A share token's ancestry could not be conclusively determined.
+
+    Domain error derived from :class:`ShareTokenOwnershipError`: when an ancestry
+    walk encounters an I/O failure or unexpected error during refresh, callers
+    must refuse rather than minting a replacement token or overwriting the
+    snapshot. The ``/api/share/*`` handlers map it to an explicit 409 (#8950).
+    """
+
+    def __init__(self, token: str, owner_session_id: str, acting_session_id: str):
+        super().__init__(token, owner_session_id, acting_session_id)
+        self.args = (
+            f"Share token '{self.token}' ancestry between '{self.owner_session_id}' "
+            f"and '{self.acting_session_id}' could not be verified",
+        )
+
+
+class ShareSnapshotUnreadable(Exception):
+    """A share snapshot exists on disk but could not be read due to an I/O failure.
+
+    Domain error, distinct from an absent or malformed snapshot: callers must
+    not acknowledge revocation or clear durable state when snapshot authority
+    cannot be confirmed.
+    """
+
+    def __init__(self, token: str):
+        self.token = str(token or "")
+        super().__init__(f"Share snapshot '{self.token}' could not be read")
+
+
+def _snapshot_owner(payload: dict | None) -> str:
+    """The session that published ``payload``, or empty for legacy snapshots."""
+    if not isinstance(payload, dict):
+        return ""
+    return str(payload.get("source_session_id") or "").strip()
+
+
+_MAX_COMPRESSION_CHAIN_HOPS = 64
+_LINEAGE_KEYS = (
+    "parent_session_id",
+    "pre_compression_snapshot",
+    "pre_compression_continuation_session_id",
+)
+
+
+class _LineageInconclusiveSentinel:
+    """Sentinel returned when session lineage cannot be confirmed due to I/O error (#8950)."""
+
+    def __bool__(self) -> bool:
+        return False
+
+    def __repr__(self) -> str:
+        return "<LINEAGE_INCONCLUSIVE>"
+
+
+_LINEAGE_INCONCLUSIVE = _LineageInconclusiveSentinel()
+
+
+def _read_session_lineage(sid: str) -> tuple[str, bool, str] | None | object:
+    """Return (parent_session_id, is_pre_compression_snapshot, continuation_session_id).
+
+    Reads from the cheap metadata prefix first; when the prefix is unavailable
+    (None) or does not carry the lineage keys (e.g. pushed past the prefix budget
+    by an oversized field such as compression_anchor_summary), falls back to a
+    NONMUTATING read of the raw persisted document (#8950 LINEAGE-RAW-F1).
+    Returns None if the session file is missing, unsafe, or unparseable.
+    Returns _LINEAGE_INCONCLUSIVE if reading the session file fails with an
+    I/O error (stat failure, permission denial, or transient failure) (#8950).
+
+    The fallback deliberately does not go through ``Session.load_metadata_only``:
+    that constructor coerces ``pre_compression_snapshot`` with ``bool()`` and
+    repairs adjacent duplicate ``_partial`` replies by saving the sidecar back,
+    so deciding ownership through it rewrites the very ancestor evidence this
+    function is validating (a malformed string marker would persist as JSON
+    ``true`` and the duplicates would collapse before any marker re-read). One
+    observation of the raw file supplies marker and reciprocal IDs together.
+    """
+    if not sid:
+        return None
+    try:
+        from api import models
+
+        if not models.is_safe_session_id(sid):
+            return None
+        session_path = models.SESSION_DIR / f"{sid}.json"
+        try:
+            st = session_path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError:
+            return _LINEAGE_INCONCLUSIVE
+
+        if not stat.S_ISREG(st.st_mode):
+            return _LINEAGE_INCONCLUSIVE
+
+        prefix = models._persisted_session_meta_prefix(sid)
+        if isinstance(prefix, dict) and all(k in prefix for k in _LINEAGE_KEYS):
+            raw_parent = prefix.get("parent_session_id")
+            raw_continuation = prefix.get("pre_compression_continuation_session_id")
+            if raw_parent is not None and not isinstance(raw_parent, str):
+                return None
+            if raw_continuation is not None and not isinstance(raw_continuation, str):
+                return None
+            return (
+                str(raw_parent or "").strip(),
+                prefix.get("pre_compression_snapshot") is True,
+                str(raw_continuation or "").strip(),
+            )
+
+        # Incomplete observation: read the raw document ONCE, without constructing
+        # a Session and without any repair (#8950 LINEAGE-RAW-F1).
+        try:
+            raw_text = session_path.read_text(encoding="utf-8")
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError:
+            return _LINEAGE_INCONCLUSIVE
+        except (UnicodeDecodeError, ValueError):
+            return None
+
+        try:
+            raw_payload = json.loads(raw_text)
+        except (json.JSONDecodeError, ValueError):
+            return None
+        if not isinstance(raw_payload, dict):
+            return None
+
+        raw_parent = raw_payload.get("parent_session_id")
+        raw_continuation = raw_payload.get("pre_compression_continuation_session_id")
+        # Malformed lineage identity fails closed instead of being coerced.
+        if raw_parent is not None and not isinstance(raw_parent, str):
+            return None
+        if raw_continuation is not None and not isinstance(raw_continuation, str):
+            return None
+
+        # Strict raw boolean: only JSON ``true`` marks a pre-compression snapshot.
+        return (
+            (raw_parent or "").strip(),
+            raw_payload.get("pre_compression_snapshot") is True,
+            (raw_continuation or "").strip(),
+        )
+    except OSError:
+        return _LINEAGE_INCONCLUSIVE
+    except Exception:
+        logger.debug("Failed to read session lineage for %s", sid, exc_info=True)
+        return None
+
+
+def _compression_continuation_state(child_sid: str, parent_sid: str) -> str:
+    """Return 'yes', 'no', or 'unknown' for *child_sid* as a continuation of *parent_sid*.
+
+    Walks the durable reciprocal compression chain backward from *child_sid*
+    to *parent_sid* up to a fixed depth bound. Each hop is verified on both
+    sides: the child must name the parent as its ``parent_session_id``, and the
+    parent must be a ``pre_compression_snapshot`` naming that exact child as its
+    ``pre_compression_continuation_session_id``.
+
+    Returns 'yes' when *child_sid* is a verified compression continuation of
+    *parent_sid*.
+
+    Returns 'unknown' when ancestry cannot be conclusively verified:
+    - the first hop (*child_sid*) has no readable lineage (sidecar absent,
+      i.e. the acting session has not been saved for the first time yet);
+    - the ancestry walk exceeds the hop depth bound (_MAX_COMPRESSION_CHAIN_HOPS);
+    - any session lineage read encounters an I/O or transient read error.
+
+    Returns 'no' when foreign ownership or broken ancestry is proven:
+    - broken reciprocal link (missing pre-compression marker or mismatched continuation id);
+    - missing or unparseable intermediate ancestor sidecar;
+    - cyclic lineage detected;
+    - unsafe or missing session identifiers;
+    - *child_sid* and *parent_sid* are identical or empty.
+    """
+    if not child_sid or not parent_sid or child_sid == parent_sid:
+        return "no"
+    try:
+        from api import models
+
+        if not models.is_safe_session_id(child_sid) or not models.is_safe_session_id(parent_sid):
+            return "no"
+
+        visited: set[str] = {child_sid}
+        curr = child_sid
+
+        for hop in range(_MAX_COMPRESSION_CHAIN_HOPS):
+            curr_lineage = _read_session_lineage(curr)
+            if curr_lineage is _LINEAGE_INCONCLUSIVE:
+                return "unknown"
+            if curr_lineage is None:
+                if hop == 0:
+                    return "unknown"
+                return "no"
+            parent_id, _, _ = curr_lineage
+            if not parent_id or not models.is_safe_session_id(parent_id):
+                return "no"
+            if parent_id in visited:
+                # Cyclic lineage detected — fail closed.
+                return "no"
+
+            parent_lineage = _read_session_lineage(parent_id)
+            if parent_lineage is _LINEAGE_INCONCLUSIVE:
+                return "unknown"
+            if parent_lineage is None:
+                return "no"
+            _, is_snapshot, continuation_id = parent_lineage
+            if not is_snapshot or continuation_id != curr:
+                # Reciprocal link broken — fail closed.
+                return "no"
+
+            if parent_id == parent_sid:
+                return "yes"
+
+            visited.add(parent_id)
+            curr = parent_id
+
+        # Exceeded max chain depth bound — undecidable ancestry, not foreign.
+        return "unknown"
+    except OSError:
+        return "unknown"
+    except Exception:
+        logger.debug(
+            "Compression continuation state check failed between %s and %s",
+            child_sid, parent_sid, exc_info=True,
+        )
+        return "unknown"
+
+
+def _is_compression_continuation(child_sid: str, parent_sid: str) -> bool:
+    """True if *child_sid* is a compression continuation of *parent_sid*.
+
+    Walks the durable reciprocal compression chain backward from *child_sid*
+    to *parent_sid* up to a fixed depth bound. Each hop is verified on both
+    sides: the child must name the parent as its ``parent_session_id``, and the
+    parent must be a ``pre_compression_snapshot`` naming that exact child as its
+    ``pre_compression_continuation_session_id``. Missing, malformed, unsafe, or
+    cyclic lineage anywhere in the chain fails closed (#8950). Inconclusive reads
+    also fail closed (return False).
+    """
+    return _compression_continuation_state(child_sid, parent_sid) == "yes"
+
+
+def _share_succession_state(owner_sid: str, acting_sid: str) -> str:
+    """'yes' | 'no' | 'unknown' — does the owner's durable record hand its share to acting_sid?
+
+    Follows the durable reciprocal compression chain forward from *owner_sid*
+    to *acting_sid*. Work is proportional to the durable chain, termination is
+    proven by distinct ids in the visited set, and the answer stays positive-only
+    ('yes' only when the walk reaches acting_sid through reciprocally verified hops).
+    Each hop requires the ancestor to be a ``pre_compression_snapshot`` naming
+    the next session as its ``pre_compression_continuation_session_id``, and the
+    declared child to name that exact previous session as its ``parent_session_id``.
+    When the walk reaches *acting_sid*, an absent or unreadable acting-session
+    sidecar is accepted because the owner durably declared the succession; a
+    readable sidecar that names a different parent contradicts it and answers 'no'.
+
+    Returns 'yes' only when the walk reaches *acting_sid* through reciprocally
+    verified hops.
+    Returns 'no' when the chain ends elsewhere, points at a deleted or unparseable
+    session, contradicts itself, or cycles.
+    Returns 'unknown' only for a genuinely inconclusive read (I/O failure on a sidecar).
+    """
+    if not owner_sid or not acting_sid or owner_sid == acting_sid:
+        return "no"
+    try:
+        from api import models
+
+        if not models.is_safe_session_id(owner_sid) or not models.is_safe_session_id(acting_sid):
+            return "no"
+
+        visited: set[str] = {owner_sid}
+        curr = owner_sid
+
+        while True:
+            curr_lineage = _read_session_lineage(curr)
+            if curr_lineage is _LINEAGE_INCONCLUSIVE:
+                return "unknown"
+            if curr_lineage is None:
+                return "no"
+
+            _, is_snapshot, continuation_id = curr_lineage
+            if not is_snapshot or not continuation_id:
+                return "no"
+            if not models.is_safe_session_id(continuation_id):
+                return "no"
+            if continuation_id in visited:
+                return "no"
+
+            if continuation_id == acting_sid:
+                acting_lineage = _read_session_lineage(acting_sid)
+                if isinstance(acting_lineage, tuple):
+                    parent_id, _, _ = acting_lineage
+                    if parent_id != curr:
+                        return "no"
+                return "yes"
+
+            next_lineage = _read_session_lineage(continuation_id)
+            if next_lineage is _LINEAGE_INCONCLUSIVE:
+                return "unknown"
+            if next_lineage is None:
+                return "no"
+            parent_id, _, _ = next_lineage
+            if parent_id != curr:
+                return "no"
+
+            visited.add(continuation_id)
+            curr = continuation_id
+    except OSError:
+        return "unknown"
+    except Exception:
+        logger.debug(
+            "Share succession state check failed between %s and %s",
+            owner_sid, acting_sid, exc_info=True,
+        )
+        return "unknown"
+
+
+def _read_share_snapshot(
+    token: str,
+    *,
+    expected_session_id: str | None = None,
+    allow_continuation: bool = False,
+) -> dict | None:
+    """Read a snapshot from disk, enforcing positive ownership when *expected_session_id* is given.
+
+    Returns the raw snapshot payload dict, or ``None`` when the file is missing
+    or unparseable. Raises :class:`ShareSnapshotUnreadable` when the file exists
+    but cannot be read due to an I/O failure. Raises :class:`ShareTokenOwnershipError`
+    when the snapshot exists, carries a non-empty ``source_session_id``, and does not
+    match *expected_session_id* (unless *allow_continuation* is true and positive
+    authority is established via backward continuation ancestry or forward owner
+    succession ('yes')). Inconclusive ancestry ('unknown') and proven foreign
+    ownership ('no') both fail closed and raise. Legacy snapshots without
+    ``source_session_id`` are accepted for any session (migration compatibility).
+    """
+    token = str(token or "").strip()
+    if not token:
+        return None
+    try:
+        path = _share_path(token)
+    except ValueError:
+        return None
+    if not path.exists():
+        return None
+    try:
+        raw_bytes = path.read_bytes()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        logger.warning("Failed to read share snapshot %s: %s", path, exc, exc_info=True)
+        raise ShareSnapshotUnreadable(token) from exc
+    try:
+        raw = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    try:
+        payload = json.loads(raw)
+    except (ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if expected_session_id is not None:
+        expected = str(expected_session_id or "").strip()
+        owner = _snapshot_owner(payload)
+        if (
+            owner
+            and expected
+            and owner != expected
+        ):
+            authorized = allow_continuation and (
+                _compression_continuation_state(expected, owner) == "yes"
+                or _share_succession_state(owner, expected) == "yes"
+            )
+            if not authorized:
+                raise ShareTokenOwnershipError(token, owner, expected)
+    return payload
+
+
 def write_share_snapshot(snapshot: dict, *, token: str = "", source_session_id: str = "") -> dict:
     """Persist a prebuilt share snapshot under ``token`` (or a fresh one).
 
@@ -1099,6 +1495,8 @@ def write_share_snapshot(snapshot: dict, *, token: str = "", source_session_id: 
     large session) and take the lock only around token resolution, this write and
     the token persist (#8255 review).
     """
+    acting_sid = str(source_session_id or "").strip()
+    reassigned_from = ""
     with _SHARE_LOCK:
         _ensure_share_dir()
         token = str(token or "").strip()
@@ -1118,13 +1516,39 @@ def write_share_snapshot(snapshot: dict, *, token: str = "", source_session_id: 
                 token = ""
                 path = None
                 existing = None
+            elif isinstance(existing, dict):
+                # #8734, #8950: the token in this session's sidecar is a claim, not proof.
+                # Never rewrite a snapshot another session owns — mint this session its
+                # own token instead, so the other session's public URL keeps serving
+                # its own conversation.
+                existing_owner = _snapshot_owner(existing)
+                if (
+                    existing_owner
+                    and acting_sid
+                    and existing_owner != acting_sid
+                ):
+                    continuation_state = _compression_continuation_state(acting_sid, existing_owner)
+                    if continuation_state == "yes":
+                        pass
+                    elif continuation_state == "no":
+                        reassigned_from = token
+                        token = ""
+                        path = None
+                        existing = None
+                        logger.warning(
+                            "Share token %s in session %s belongs to session %s; minted a "
+                            "new token instead of overwriting that snapshot (#8734)",
+                            reassigned_from, acting_sid, existing_owner,
+                        )
+                    else:
+                        raise ShareTokenAncestryUncertainError(token, existing_owner, acting_sid)
         if path is None:
             token = secrets.token_urlsafe(18)
             path = _share_path(token)
         now = time.time()
         payload = {
             "token": token,
-            "source_session_id": str(source_session_id or ""),
+            "source_session_id": acting_sid,
             "title": snapshot["title"],
             "messages": snapshot["messages"],
             "message_count": snapshot["message_count"],
@@ -1141,6 +1565,8 @@ def write_share_snapshot(snapshot: dict, *, token: str = "", source_session_id: 
         "share_message_count": payload["message_count"],
         "share_created_at": payload["created_at"],
         "share_updated_at": payload["updated_at"],
+        "token_reassigned": bool(reassigned_from),
+        "replaced_token": reassigned_from,
     }
 
 
@@ -1161,13 +1587,16 @@ def _share_owner_exists(payload: dict) -> bool:
     included (they get a metadata-only sidecar), and every snapshot records that
     ``source_session_id``. So a stat of that one path answers the question. The
     sidecar is never opened: this runs for anonymous requests, and a sidecar can
-    be tens of MiB. A snapshot without a valid owner id, or whose owner's sidecar
-    is gone (the conversation was deleted, including by a delete from before
-    this check existed), is not served.
+    be tens of MiB. A snapshot without a valid, verifiable owner id, or whose owner's
+    sidecar is gone (the conversation was deleted), is fail-closed and not served
+    (#8950).
     """
-    sid = payload.get("source_session_id")
-    if not isinstance(sid, str) or not sid:
+    if not isinstance(payload, dict):
         return False
+    sid = payload.get("source_session_id")
+    if not isinstance(sid, str) or not sid.strip():
+        return False
+    sid = sid.strip()
     try:
         from api import models
 
@@ -1179,22 +1608,15 @@ def _share_owner_exists(payload: dict) -> bool:
         return False
 
 
-def load_share(token: str) -> dict | None:
+def load_share(token: str, *, expected_session_id: str | None = None) -> dict | None:
     """The public view of a share, or ``None`` (the caller answers 404).
 
     A refused snapshot (revoked, or its conversation no longer exists) gives the
     same ``None`` as an unknown token (#8837).
     """
     try:
-        path = _share_path(token)
-    except ValueError:
-        return None
-    if not path.exists():
-        return None
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        logger.warning("Failed to read share snapshot %s", path, exc_info=True)
+        payload = _read_share_snapshot(token, expected_session_id=expected_session_id)
+    except ShareSnapshotUnreadable:
         return None
     if not isinstance(payload, dict):
         return None
@@ -1254,21 +1676,53 @@ def revoke_share_owned_by(token: str, session_id: str) -> bool:
 
 
 def revoke_share(session) -> bool:
+    """Revoke the share snapshot associated with *session*.
+
+    Enforces positive ownership against the snapshot on disk. Accepts the session
+    itself, a verified backward compression continuation of the owner, or a verified
+    forward owner succession so that inherited links can be closed cleanly.
+    Inconclusive ancestry ('unknown') does not authorize revocation.
+    Raises :class:`ShareTokenOwnershipError` when positive authority is not proven.
+    Returns True on successful revocation or if the snapshot was already revoked,
+    and False on I/O or resolution failure.
+    """
     token = str(getattr(session, "share_token", "") or "").strip()
     if not token:
         return False
+    session_id = str(getattr(session, "session_id", "") or "")
     with _SHARE_LOCK:
+        # #8950 DELETED-PARENT-N1: a snapshot that already carries revoked_at
+        # serves nothing, so clearing the stale token must succeed. When the
+        # compression parent is deleted, its delete revokes the link and removes
+        # the parent's file, so the continuation is left holding a token whose
+        # ownership can no longer be verified -- refusing here answered 409 on a
+        # link that was already dead while the base answered 200. Nothing is
+        # exposed by accepting: this only clears the caller's own pair.
+        try:
+            already_revoked = _read_share_snapshot(token)
+        except ShareSnapshotUnreadable:
+            return False
+        if isinstance(already_revoked, dict) and already_revoked.get("revoked_at"):
+            return True
+        # #8734: revoke must prove the token is this session's. Otherwise the
+        # request would take down another session's link while its owner still
+        # shows it as shared. Raises ShareTokenOwnershipError (named refusal).
+        # #8950: require positive authority via backward compression continuation
+        # or forward owner succession; inconclusive ancestry ('unknown') is refused.
+        try:
+            payload = _read_share_snapshot(
+                token,
+                expected_session_id=session_id,
+                allow_continuation=True,
+            )
+        except ShareSnapshotUnreadable:
+            return False
+        if not isinstance(payload, dict):
+            return True
         try:
             path = _share_path(token)
         except ValueError:
             return False
-        if path.exists():
-            try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
-            except Exception:
-                payload = {}
-            if not isinstance(payload, dict):
-                payload = {}
-            payload["revoked_at"] = time.time()
-            _write_json_atomic(path, payload)
+        payload["revoked_at"] = time.time()
+        _write_json_atomic(path, payload)
     return True
